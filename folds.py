@@ -8,8 +8,11 @@ from collections import Counter
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import RepeatedKFold, RepeatedStratifiedKFold
-
+from sklearn.model_selection import (
+    RepeatedKFold,
+    RepeatedStratifiedKFold,
+    train_test_split,
+)
 
 PRODUCT_COLUMNS = [
     "product_type", "product_gender", "macro_function", "function", "sub_function",
@@ -28,7 +31,9 @@ class ProductSales:
         self.train = codes[:len(train)]
         self.test = codes[len(train):]
         self.size = int(codes.max()) + 1
-        self.targets = train["target"].to_numpy(dtype=float)
+        self.train_index = train.index.copy()
+        self.test_index = test.index.copy()
+        self.targets = train["target"].to_numpy(dtype=float, copy=True)
         if not np.isfinite(self.targets).all() or (self.targets < 0).any():
             raise ValueError("Sales targets must be finite and non-negative")
 
@@ -46,47 +51,98 @@ class ProductSales:
         return leave_one_out, means[self.train[valid]], means[self.test]
 
 
-def train_kfold(params, x_train, y_train, x_test=None, folds=5, stratify=None,
-                random_state=4242, repeats=10, product_sales=None, retain_models=True):
+def _select_rounds(config, budget, patience, verbose, rows, y, build):
+    """Select an iteration count without exposing the evaluation split."""
+    import xgboost as xgb
+
+    if not patience or len(rows) < 2:
+        return budget
+    fit, stopping = train_test_split(rows, test_size=0.2, random_state=4242)
+    fit_data, stopping_data, _ = build(fit, stopping, False)
+    inner = xgb.DMatrix(fit_data, label=y[fit])
+    monitor = xgb.DMatrix(stopping_data, label=y[stopping])
+    tuned = xgb.train(config, inner, budget, evals=[(monitor, "stopping")],
+                      early_stopping_rounds=patience, verbose_eval=verbose)
+    return tuned.best_iteration + 1
+
+
+def fit_forecast(params, rows, valid, y, build, *, predict=True):
+    """Fit on all training rows after tuning. Score on untouched rows last.
+
+    build(fit, other, predict) must fit any encoders using only fit, then
+    transform those rows, other and optionally the competition test rows.
+    """
     import xgboost as xgb
 
     config = dict(params)
-    rounds = config.pop("nrounds", 100000)
-    early_stop = config.pop("early_stopping_rounds", 50)
+    budget = config.pop("nrounds", 100000)
+    patience = config.pop("early_stopping_rounds", 50)
     verbose = config.pop("verbose_eval", False)
-    if hasattr(x_train, "columns") and x_test is not None:
+    rounds = _select_rounds(config, budget, patience, verbose, rows, y, build)
+    fit_data, valid_data, test_data = build(rows, valid, predict)
+    model = xgb.train(config, xgb.DMatrix(fit_data, label=y[rows]), rounds)
+    evaluation = xgb.DMatrix(valid_data, label=y[valid])
+    forecasts = model.predict(evaluation)
+    # Keep the caller's metric, including the last metric in a list.
+    score = float(model.eval(evaluation).rsplit(":", 1)[-1])
+    predicted = model.predict(xgb.DMatrix(test_data)) if test_data is not None else None
+    return model, forecasts, predicted, score
+
+
+def train_kfold(params, x_train, y_train, x_test=None, folds=5, stratify=None,
+                random_state=4242, repeats=10, product_sales=None, retain_models=True,
+                transform=None):
+    """Average forecasts over folds and rows over repeats, in the supplied order."""
+    for column in (y_train, stratify):
+        if (isinstance(column, pd.Series) and isinstance(x_train, pd.DataFrame)
+                and not column.index.equals(x_train.index)):
+            raise ValueError("Training labels and strata must use the feature index")
+    y = np.asarray(y_train, dtype=float)
+    if y.shape != (len(x_train),) or not np.isfinite(y).all():
+        raise ValueError("Expected one finite label per training row")
+    if isinstance(x_train, pd.DataFrame) and isinstance(x_test, pd.DataFrame):
         x_test = x_test[x_train.columns]
-    x = np.asarray(x_train)
-    y = np.asarray(y_train)
     if product_sales is not None:
-        if (len(product_sales.train) != len(x)
+        if (len(product_sales.train) != len(x_train)
                 or x_test is None or len(product_sales.test) != len(x_test)):
             raise ValueError("Product rows must match training and prediction matrices")
-    test = None if x_test is None or product_sales is not None else xgb.DMatrix(np.asarray(x_test))
+        for frame, expected in ((x_train, product_sales.train_index), (x_test, product_sales.test_index)):
+            if isinstance(frame, pd.DataFrame) and not frame.index.equals(expected):
+                raise ValueError("Product rows must use the feature index")
+
+    def build(fit, valid, predict):
+        test = x_test if predict else None
+        if transform is None:
+            x = np.asarray(x_train)
+            first, second = x[fit], x[valid]
+            if test is not None:
+                test = np.asarray(test)
+        else:
+            first, second, test = transform(x_train.iloc[fit], x_train.iloc[valid], test)
+        if product_sales is not None:
+            fit_mean, valid_mean, test_mean = product_sales.encode(fit, valid)
+            first = np.column_stack((first, fit_mean))
+            second = np.column_stack((second, valid_mean))
+            if test is not None:
+                test = np.column_stack((test, test_mean))
+        return first, second, test
+
     splitter = RepeatedKFold if stratify is None else RepeatedStratifiedKFold
     cv = splitter(n_splits=folds, n_repeats=repeats, random_state=random_state)
     estimates = np.zeros(len(y))
     models, scores = [], []
     predictions = np.zeros(len(x_test)) if x_test is not None else None
     importance = Counter()
-    for train_idx, valid_idx in cv.split(x, stratify):
-        fit_data, valid_data = x[train_idx], x[valid_idx]
-        if product_sales is not None:
-            fit_mean, valid_mean, test_mean = product_sales.encode(train_idx, valid_idx)
-            fit_data = np.column_stack((fit_data, fit_mean))
-            valid_data = np.column_stack((valid_data, valid_mean))
-            test = xgb.DMatrix(np.column_stack((x_test, test_mean)))
-        train = xgb.DMatrix(fit_data, label=y[train_idx])
-        valid = xgb.DMatrix(valid_data, label=y[valid_idx])
-        model = xgb.train(config, train, rounds, evals=[(valid, "valid")],
-                          early_stopping_rounds=early_stop, verbose_eval=verbose)
-        limit = (0, model.best_iteration + 1)
-        estimates[valid_idx] += model.predict(valid, iteration_range=limit) / repeats
-        if test is not None:
-            predictions += model.predict(test, iteration_range=limit)
-        scores.append(model.best_score)
+    for train_idx, valid_idx in cv.split(x_train, stratify):
+        model, valid_pred, test_pred, score = fit_forecast(
+            params, train_idx, valid_idx, y, build, predict=x_test is not None
+        )
+        estimates[valid_idx] += valid_pred
+        if predictions is not None:
+            predictions += test_pred
+        scores.append(score)
         importance.update(model.get_score())
         if retain_models:
             models.append(model)
     average = predictions / len(scores) if predictions is not None else None
-    return models, estimates, average, dict(importance), np.mean(scores)
+    return models, estimates / repeats, average, dict(importance), np.mean(scores)
