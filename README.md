@@ -14,3 +14,25 @@ The final solution is an ensemble of the submissions:
 The 0.93 constant is applied to the submission before uploading - this improves performance significantly as the test set tends to have fewer sales than the training set. This is an example of LB probing.
 
 The code is somewhat messy due to the fast pace of the competition, which didn't allow time for any sort of code management or cleaning. I wouldn't hold my breath for the solution to be completely reproducible!
+
+## Reproducing the blend
+
+Use Python with NumPy, pandas, scikit-learn and XGBoost 2.1 or later.
+Put the competition CSV files in `../input` relative to the notebook
+directory. Start both notebooks from the directory containing `folds.py`.
+
+1. Run `nb1.ipynb` to create the first submission and the two feature tables.
+2. Run `nb2.ipynb` with `USE_NB1 = True`, then with it set to `False`.
+   Restart the kernel between runs. The two results have distinct filenames.
+3. Run the command below to combine the three CSV files by ID. The script
+   rejects missing or duplicate IDs and preserves the first file's order.
+
+```sh
+python ensemble.py silly-raddar-sub4.csv submission_xgb6_bag30.csv submission_standalone.csv
+python -m unittest -v
+```
+
+The blend is saved to a new `ensemble.csv`. The original notebooks use
+target-derived features and shared train/test transformations. Treat their
+validation scores as exploratory. Reproducing the exact historical leaderboard
+score depends on the original data and library versions.
